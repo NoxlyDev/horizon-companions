@@ -1,27 +1,33 @@
 //! The battle HUD: two fighter cards, a message box and a menu, over the world.
-//! For now it runs a practice bout on the client only, with stand-in damage; the
-//! party is never changed. The server's battle will fill the same `Battle`.
-//! Look, move names and opponent are this mod's own.
+//! It plays the steps the server sends (`duel.rs`) and sends back one choice at a
+//! time; no rule is decided here. The look is this mod's own.
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use mod_api::{DrawContext, GuiEntity, GuiEntityLook, GuiEntityView};
 
+use crate::bout::{Effect, Step, moves};
+use crate::duel::{Start, Update};
 use crate::party::{Member, Party, SIZE};
 use crate::ui::{
-    ACCENT, BAD, EDGE, GOOD, INSET, MUTED, PANEL, Rect, WARN, WHITE, block, centred, fitted, panel,
+    self,
+    ACCENT, BAD, EDGE, GOOD, INSET, MUTED, PANEL, Rect, Request, WARN, WHITE, block, centred, fitted, panel,
     type_colour,
 };
+use mod_api::VarInt;
 
 /// Ticks each message stays before the next step.
 const STEP: u32 = 24;
+/// Ticks to wait for the server before letting the player choose again.
+const PATIENCE: u32 = 100;
 
 struct Fighter {
-    kind: &'static str,
+    kind: String,
     name: String,
     level: i32,
-    types: &'static str,
+    types: String,
     health: f32,
     max: f32,
     /// The health the bar shows, sliding towards the real one.
@@ -40,10 +46,10 @@ const FLOAT: f32 = 22.0;
 impl Fighter {
     fn of(member: &Member) -> Self {
         Self {
-            kind: member.species().id,
+            kind: member.species().id.to_owned(),
             name: member.name().to_owned(),
             level: member.level,
-            types: member.species().types,
+            types: member.species().types.to_owned(),
             health: member.health,
             max: member.max_hp(),
             shown: member.health,
@@ -52,9 +58,9 @@ impl Fighter {
             popup: None,
         }
     }
-    fn hit(&mut self, amount: f32) {
-        self.popup = Some((amount.min(self.health), 0.0));
-        self.health = (self.health - amount).max(0.0);
+    fn hit(&mut self, left: f32) {
+        self.popup = Some(((self.health - left).max(0.0), 0.0));
+        self.health = left;
         self.hurt = 10;
     }
     /// Moves what is only for the eye, by the frame rather than the tick.
@@ -69,33 +75,6 @@ impl Fighter {
     }
 }
 
-struct Move {
-    name: &'static str,
-    kind: &'static str,
-    power: i32,
-    uses: i32,
-    most: i32,
-}
-
-/// Four moves for a creature: one of its own element, three plain ones.
-fn moves(types: &str) -> [Move; 4] {
-    let kind = |name| match name {
-        "Grass" => ("Cambuk Sulur", "Grass"),
-        "Fire" => ("Semburan Bara", "Fire"),
-        "Water" => ("Pancuran Deras", "Water"),
-        "Electric" => ("Sengatan Kilat", "Electric"),
-        _ => ("Tenaga Dalam", "Normal"),
-    };
-    let own = kind(types.split('/').next().unwrap_or_default());
-    [
-        ("Hantam", "Normal", 8, 30),
-        (own.0, own.1, 11, 15),
-        ("Seruduk", "Normal", 14, 8),
-        ("Pamungkas", "Normal", 20, 3),
-    ]
-    .map(|(name, kind, power, most)| Move { name, kind, power, uses: most, most })
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Menu {
     Root,
@@ -103,29 +82,22 @@ enum Menu {
     Swap,
 }
 
-enum Effect {
-    Say,
-    HitFoe(f32),
-    HitMe(f32),
-    /// The player's turn again.
-    Turn,
-    /// Somebody has to come in for the one that fell.
-    MustSwap,
-    Over,
-}
-
 struct Battle {
     party: Party,
     slot: usize,
     me: Fighter,
     foe: Fighter,
-    moves: [Move; 4],
-    turn: u32,
+    /// Uses left of each move of the one fighting.
+    uses: Vec<VarInt>,
+    turn: i32,
+    practice: bool,
     log: Vec<String>,
     menu: Menu,
     cursor: usize,
-    steps: VecDeque<(String, Effect)>,
+    steps: VecDeque<Step>,
     wait: u32,
+    /// Ticks since a choice went to the server, until it answers.
+    sent: Option<u32>,
     must_swap: bool,
     over: bool,
     size: [f32; 2],
@@ -133,6 +105,8 @@ struct Battle {
 }
 
 static BATTLE: Mutex<Option<Battle>> = Mutex::new(None);
+/// A battle has begun: the next client tick opens the screen.
+static OPEN: AtomicBool = AtomicBool::new(false);
 
 /// One entry of the menu now open.
 struct Choice {
@@ -145,42 +119,52 @@ struct Choice {
 }
 
 impl Battle {
-    fn new(party: Party, slot: usize) -> Self {
-        let me = Fighter::of(&party[slot]);
-        let max = 40.0 + me.level as f32 * 2.0;
+    /// None when the party the client knows has no such slot.
+    fn new(party: Party, start: &Start) -> Option<Self> {
+        let slot = usize::try_from(start.slot.0).ok()?;
+        let me = Fighter::of(party.get(slot)?);
         let foe = Fighter {
-            kind: "minecraft:armor_stand",
-            name: "Boneka Latihan".into(),
-            level: me.level,
-            types: "Normal",
-            health: max,
-            max,
-            shown: max,
+            kind: start.kind.clone(),
+            name: start.name.clone(),
+            level: start.level.0,
+            types: start.types.clone(),
+            health: start.health,
+            max: start.max.max(1.0),
+            shown: start.health,
             hurt: 0,
             enter: 1.0,
             popup: None,
         };
-        Self {
+        Some(Self {
             slot,
-            moves: moves(me.types),
-            log: vec!["Latihan dimulai!".into(), format!("Apa yang dilakukan {}?", me.name)],
             me,
             foe,
             party,
+            uses: Vec::new(),
+            practice: start.practice,
+            log: Vec::new(),
             turn: 1,
             menu: Menu::Root,
             cursor: 0,
             steps: VecDeque::new(),
             wait: 0,
+            sent: None,
             must_swap: false,
             over: false,
             size: [0.0; 2],
             age: 0,
-        }
+        })
     }
 
     fn busy(&self) -> bool {
-        self.wait > 0 || !self.steps.is_empty()
+        self.wait > 0 || !self.steps.is_empty() || self.sent.is_some_and(|t| t < PATIENCE)
+    }
+
+    /// Sends a choice and waits for what comes of it.
+    fn send(&mut self, request: Request) {
+        ui::request(request);
+        self.sent = Some(0);
+        self.open(Menu::Root);
     }
 
     fn choices(&self) -> Vec<Choice> {
@@ -194,20 +178,25 @@ impl Battle {
         if self.over {
             return vec![choice("Selesai", String::new(), "Kembali ke dunia", ACCENT, true)];
         }
+        let (catch, flee) = if self.practice {
+            ("Tidak bisa di latihan", "Akhiri latihan")
+        } else {
+            ("Pakai satu lentera", "Bisa gagal")
+        };
         match self.menu {
             Menu::Root => vec![
                 choice("Serang", String::new(), "Pilih jurus", BAD, true),
                 choice("Ganti", String::new(), "Tukar yang maju", GOOD, self.party.len() > 1),
-                choice("Tangkap", String::new(), "Tidak bisa di latihan", WARN, false),
-                choice("Kabur", String::new(), "Akhiri latihan", MUTED, true),
+                choice("Tangkap", String::new(), catch, WARN, !self.practice),
+                choice("Kabur", String::new(), flee, MUTED, true),
             ],
-            Menu::Moves => self
-                .moves
+            Menu::Moves => moves(&self.me.types)
                 .iter()
-                .map(|m| {
-                    let uses = format!("{}/{}", m.uses, m.most);
-                    let about = format!("{}  -  Kekuatan {}", m.kind, m.power);
-                    choice(m.name, uses, &about, type_colour(m.kind), m.uses > 0)
+                .zip(&self.uses)
+                .map(|(m, left)| {
+                    let uses = format!("{}/{}", left.0, m.most);
+                    let about = format!("{} {}  Kena {}%", m.kind, m.power, m.hit);
+                    choice(m.name, uses, &about, type_colour(m.kind), left.0 > 0)
                 })
                 .collect(),
             Menu::Swap => self
@@ -236,10 +225,6 @@ impl Battle {
         self.cursor = usable.unwrap_or(0);
     }
 
-    fn queue(&mut self, text: String, effect: Effect) {
-        self.steps.push_back((text, effect));
-    }
-
     /// Takes choice `i`; false when the battle screen should close.
     fn choose(&mut self, i: usize) -> bool {
         if self.over {
@@ -252,29 +237,12 @@ impl Battle {
         match (self.menu, i) {
             (Menu::Root, 0) => self.open(Menu::Moves),
             (Menu::Root, 1) => self.open(Menu::Swap),
-            (Menu::Root, _) => return false,
-            (Menu::Moves, _) => {
-                self.moves[i].uses -= 1;
-                let used = &self.moves[i];
-                let text = format!("{} memakai {}!", self.me.name, used.name);
-                let damage = used.power as f32 + self.me.level as f32 * 0.5;
-                self.queue(text, Effect::HitFoe(damage));
-                self.open(Menu::Root);
-            }
-            (Menu::Swap, _) => {
-                let forced = std::mem::take(&mut self.must_swap);
-                self.slot = i;
-                self.me = Fighter::of(&self.party[i]);
-                self.moves = moves(self.me.types);
-                self.queue(format!("Maju, {}!", self.me.name), Effect::Say);
-                // Coming in for a fallen one costs no turn.
-                if forced {
-                    self.ask();
-                } else {
-                    self.foe_moves();
-                }
-                self.open(Menu::Root);
-            }
+            (Menu::Root, 2) => self.send(Request::Catch),
+            // Practice just closes, which tells the server too.
+            (Menu::Root, _) if self.practice => return false,
+            (Menu::Root, _) => self.send(Request::Flee),
+            (Menu::Moves, _) => self.send(Request::Move { index: VarInt(i as i32) }),
+            (Menu::Swap, _) => self.send(Request::Bring { slot: VarInt(i as i32) }),
         }
         true
     }
@@ -284,62 +252,58 @@ impl Battle {
         !self.over && !self.busy() && self.menu != Menu::Root && !self.must_swap
     }
 
-    fn ask(&mut self) {
-        self.queue(format!("Apa yang dilakukan {}?", self.me.name), Effect::Turn);
-    }
-
-    fn foe_moves(&mut self) {
-        let damage = 3.0 + self.me.level as f32 * 0.3;
-        self.queue(format!("{} berayun balik!", self.foe.name), Effect::HitMe(damage));
-    }
-
-    /// Back one menu; false at the root, where it leaves.
+    /// Back one menu; false to leave. A real battle is only left by fleeing, or
+    /// when the server has stopped answering.
     fn back(&mut self) -> bool {
-        if self.over || self.menu == Menu::Root {
-            return self.busy() && !self.over;
+        if self.over || self.sent.is_some_and(|t| t >= PATIENCE) {
+            return false;
         }
-        if !self.must_swap {
+        if self.busy() || self.must_swap {
+            return true;
+        }
+        if self.menu != Menu::Root {
             self.open(Menu::Root);
+            return true;
         }
-        true
+        self.cursor = 3;
+        !self.practice
     }
 
     fn tick(&mut self) {
         self.age += 1;
         self.me.tick();
         self.foe.tick();
+        self.sent = self.sent.map(|t| t + 1);
         self.wait = self.wait.saturating_sub(1);
         if self.wait > 0 {
             return;
         }
-        let Some((text, effect)) = self.steps.pop_front() else {
+        let Some(Step { text, effect }) = self.steps.pop_front() else {
             return;
         };
         self.log.push(text);
         self.wait = STEP;
         match effect {
             Effect::Say => {}
-            Effect::HitFoe(damage) => {
-                self.foe.hit(damage);
-                if self.foe.health > 0.0 {
-                    self.foe_moves();
-                } else {
-                    self.queue(format!("{} roboh. Kamu menang!", self.foe.name), Effect::Over);
+            Effect::Hit { mine: false, health } => self.foe.hit(health),
+            Effect::Hit { mine: true, health } => {
+                self.me.hit(health);
+                self.party[self.slot].health = health;
+            }
+            Effect::Enter { slot } => {
+                let slot = usize::try_from(slot.0).unwrap_or(usize::MAX);
+                if let Some(member) = self.party.get(slot) {
+                    self.me = Fighter::of(member);
+                    self.slot = slot;
                 }
             }
-            Effect::HitMe(damage) => {
-                self.me.hit(damage);
-                self.party[self.slot].health = self.me.health;
-                if self.me.health > 0.0 {
-                    self.turn += 1;
-                    self.ask();
-                } else if self.party.iter().any(|m| m.health > 0.0) {
-                    self.queue(format!("{} pingsan!", self.me.name), Effect::MustSwap);
-                } else {
-                    self.queue("Semua pingsan. Kamu kalah.".into(), Effect::Over);
-                }
+            Effect::Turn { turn, uses } => {
+                self.turn = turn.0;
+                self.uses = uses;
+                self.must_swap = false;
+                self.wait = 0;
+                self.open(Menu::Root);
             }
-            Effect::Turn => self.wait = 0,
             Effect::MustSwap => {
                 self.must_swap = true;
                 self.wait = 0;
@@ -435,7 +399,7 @@ fn card(draw: &mut dyn DrawContext, fighter: &Fighter, rect: Rect, mine: bool) {
         0.0,
         GuiEntityLook::Turned { yaw, pitch: 0.0 },
     );
-    if draw.entity(&GuiEntity::kind(fighter.kind), view).is_err() {
+    if draw.entity(&GuiEntity::kind(&fighter.kind), view).is_err() {
         centred(draw, "?", face, MUTED);
     }
     let (left, room) = (x + 39.0, w - 44.0);
@@ -572,19 +536,32 @@ pub fn active() -> bool {
     BATTLE.lock().unwrap().is_some()
 }
 
+/// Leaves the battle for another screen; the server ends it too.
 pub fn stop() {
-    *BATTLE.lock().unwrap() = None;
+    if BATTLE.lock().unwrap().take().is_some_and(|b| !b.over) {
+        ui::request(Request::Quit);
+    }
 }
 
-/// Starts a practice bout with the selected creature, or the first able one.
-/// False when none can fight.
-pub fn start(party: Party, selected: usize) -> bool {
-    let able = |i: &usize| party.get(*i).is_some_and(|m| m.health > 0.0);
-    let Some(slot) = Some(selected).filter(able).or_else(|| (0..party.len()).find(able)) else {
-        return false;
-    };
-    *BATTLE.lock().unwrap() = Some(Battle::new(party, slot));
-    true
+/// What the server says: a battle's beginning, or the next steps of it.
+pub fn receive(update: Update) {
+    let mut battle = BATTLE.lock().unwrap();
+    if let Some(start) = &update.start {
+        *battle = Battle::new(ui::party(), start);
+        if battle.is_none() {
+            ui::request(Request::Quit);
+            return;
+        }
+        OPEN.store(true, Ordering::Relaxed);
+    }
+    if let Some(b) = battle.as_mut() {
+        b.sent = None;
+        b.steps.extend(update.steps);
+    }
+}
+
+pub fn take_open() -> bool {
+    OPEN.swap(false, Ordering::Relaxed)
 }
 
 /// A client tick; `open` says whether our screen is still up.
@@ -594,6 +571,9 @@ pub fn tick(open: bool) {
         b.tick();
         // Closed by something else, such as dying. The first ticks are for opening.
         if !open && b.age > 5 {
+            if !b.over {
+                ui::request(Request::Quit);
+            }
             *battle = None;
         }
     }
@@ -671,63 +651,114 @@ mod tests {
         }
     }
 
+    fn begin(practice: bool, party: &[Member], slot: usize) {
+        ui::set_party(party.to_vec());
+        ui::take_requests();
+        let start = Start {
+            slot: VarInt(slot as i32),
+            practice,
+            kind: "minecraft:armor_stand".into(),
+            name: "Lawan Uji".into(),
+            types: "Normal".into(),
+            level: VarInt(9),
+            health: 40.0,
+            max: 40.0,
+        };
+        receive(Update { start: Some(start), steps: vec![say("Mulai!"), turn(1, 30)] });
+        assert!(take_open() && !take_open());
+        settle();
+    }
+
+    fn step(text: &str, effect: Effect) -> Step {
+        Step { text: text.into(), effect }
+    }
+    fn say(text: &str) -> Step {
+        step(text, Effect::Say)
+    }
+    fn turn(turn: i32, first: i32) -> Step {
+        let uses = [first, 15, 8, 3].map(VarInt).to_vec();
+        step("Apa yang dilakukan Lumo?", Effect::Turn { turn: VarInt(turn), uses })
+    }
+    fn answer(steps: Vec<Step>) {
+        receive(Update { start: None, steps });
+    }
+
+    /// One test: the state is shared. `ui`'s is too, so its lock comes first.
     #[test]
-    fn a_practice_bout_from_start_to_end() {
-        assert!(!start(vec![member(0, 5, 0.0, 0, "")], 0), "nobody able");
-        let party = vec![member(0, 12, 0.0, 0, ""), member(0, 9, 0.4, 0, ""), member(0, 15, 1.0, 0, "")];
-        assert!(start(party, 0));
-        assert_eq!(with(|b| b.slot), 1, "the fallen one is passed over");
+    fn plays_what_the_server_says() {
+        let _alone = crate::ui::tests::ALONE.lock().unwrap();
+        let party =
+            [member(0, 12, 0.0, 0, ""), member(0, 9, 0.4, 0, ""), member(0, 15, 1.0, 0, "")];
+        begin(false, &party, 1);
         dump("battle_root", |c| screen(c, [0.0, 0.0]));
 
+        // Menus: Escape and the button go back, and never out of a real battle.
+        let at = Layout::new([427.0, 240.0]);
         assert!(!key("key.keyboard.enter"));
         assert_eq!(with(|b| b.menu), Menu::Moves);
         dump("battle_moves", |c| screen(c, [0.0, 0.0]));
-        assert!(!key("key.keyboard.escape"), "Escape goes back first");
+        assert!(!key("key.keyboard.escape"));
         assert_eq!(with(|b| b.menu), Menu::Root);
-
-        // The same with the button.
-        let at = Layout::new([427.0, 240.0]);
         key("key.keyboard.enter");
         assert!(!pressed(middle(at.back), 0));
         assert_eq!(with(|b| b.menu), Menu::Root);
-        assert!(!pressed(middle(at.back), 0), "no way back from the root by it");
-        assert!(active());
+        assert!(!key("key.keyboard.escape"), "only fleeing leaves");
+        assert!(ui::take_requests().is_empty());
 
-        // Clicking works like the keys, and nothing is taken twice.
-        assert!(!pressed(middle(at.choice(0, 4)), 0));
-        assert!(!pressed(middle(at.choice(1, 4)), 0));
-        let before = with(|b| b.foe.health);
-        assert!(!pressed(middle(at.choice(1, 4)), 0));
+        // One choice goes out once, and the menu waits for the answer.
+        pressed(middle(at.choice(0, 4)), 0);
+        pressed(middle(at.choice(1, 4)), 0);
+        pressed(middle(at.choice(1, 4)), 0);
+        assert_eq!(ui::take_requests(), [Request::Move { index: VarInt(1) }]);
+        tick(true);
+        assert!(with(|b| b.busy()));
+        answer(vec![
+            step("Lumo memakai Sengatan Kilat!", Effect::Hit { mine: false, health: 24.0 }),
+            step("Lawan Uji memakai Hantam!", Effect::Hit { mine: true, health: 0.0 }),
+            say("Lumo pingsan!"),
+            step("Siapa yang maju?", Effect::MustSwap),
+        ]);
         for _ in 0..8 {
             tick(true);
         }
         dump("battle_hit", |c| screen(c, [0.0, 0.0]));
         settle();
-        assert!(with(|b| b.foe.health) < before);
-        assert_eq!(with(|b| (b.turn, b.moves[1].uses)), (2, 14));
-        assert_eq!(with(|b| b.foe.shown), with(|b| b.foe.health), "the bar catches up");
+        assert_eq!(with(|b| (b.foe.health, b.foe.shown, b.party[1].health)), (24.0, 24.0, 0.0));
 
         // A fall forces a swap that can't be backed out of.
-        with(|b| b.me.health = 1.0);
-        key("key.keyboard.enter");
-        key("key.keyboard.enter");
-        settle();
-        assert!(with(|b| b.must_swap && b.menu == Menu::Swap));
         assert!(!key("key.keyboard.escape"));
         assert_eq!(with(|b| b.menu), Menu::Swap);
         dump("battle_swap", |c| screen(c, [0.0, 0.0]));
-        assert!(!key("key.keyboard.enter"));
+        key("key.keyboard.enter");
+        assert_eq!(ui::take_requests(), [Request::Bring { slot: VarInt(2) }]);
+        answer(vec![step("Maju, Lumo!", Effect::Enter { slot: VarInt(2) }), turn(2, 0)]);
         settle();
-        assert_eq!(with(|b| b.slot), 2);
+        assert_eq!(with(|b| (b.slot, b.me.level, b.turn, b.must_swap)), (2, 15, 2, false));
+        key("key.keyboard.enter");
+        assert_eq!(with(|b| b.cursor), 1, "a move with no uses is passed over");
+        key("key.keyboard.escape");
 
-        with(|b| b.foe.health = 1.0);
+        // No answer: after a while the player may choose again, or leave.
+        key("key.keyboard.right");
+        key("key.keyboard.down");
         key("key.keyboard.enter");
-        key("key.keyboard.enter");
+        assert_eq!(ui::take_requests(), [Request::Flee]);
+        for _ in 0..PATIENCE {
+            tick(true);
+        }
+        assert!(!with(|b| b.busy()));
+        answer(vec![step("Kamu menang!", Effect::Over)]);
         settle();
-        assert!(with(|b| b.over));
         dump("battle_over", |c| screen(c, [0.0, 0.0]));
         assert!(key("key.keyboard.enter"), "and it closes");
         tick(false);
-        assert!(!active(), "gone once its screen is");
+        assert!(!active() && ui::take_requests().is_empty());
+
+        // Practice can be walked out of; the server hears of it.
+        begin(true, &party, 1);
+        assert!(key("key.keyboard.escape"));
+        tick(false);
+        assert!(!active());
+        assert_eq!(ui::take_requests(), [Request::Quit]);
     }
 }

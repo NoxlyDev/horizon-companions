@@ -31,6 +31,12 @@ pub fn wild_level(id: u32) -> i32 {
     3 + (id.wrapping_mul(2_654_435_761) >> 16) as i32 % 13
 }
 
+/// The entity's level, or the one it would have been given.
+pub fn level_of(host: &mut dyn ServerHost, entity: EntityRef) -> i32 {
+    let saved = LEVEL.get_existing(host, Holder::Entity(entity.id()));
+    saved.ok().flatten().unwrap_or_else(|| wild_level(entity.id()))
+}
+
 /// The name tag: the name and the level.
 pub fn set_name(host: &mut dyn ServerHost, entity: EntityRef, name: &str, level: i32) {
     let _ = entity.set_custom_name(host, Some(Text::literal(format!("{name} Lv.{level}"))));

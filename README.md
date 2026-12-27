@@ -10,11 +10,14 @@ The in-game text is in Indonesian.
 - Party of six, saved on the player, with nicknames, levels and health that recovers over time
 - Party bar on the HUD and a summary screen: info, stat chart, drag to swap, rename
 - Bone-animated creatures (idle, walk, blink)
-- Battle HUD: fighter cards, damage numbers, party pips, moves and swapping, by mouse or keys.
-  For now it is a practice bout against a training dummy. It runs on the client with stand-in damage
+- Turn-based battles, decided on the server: elements, accuracy, limited moves, swapping, fleeing,
+  experience and levels. Health and experience stay after the battle
+- Catching by chance: the more a creature is hurt, the better. In battle or with a thrown lantern
+- Battle HUD: fighter cards, damage numbers, party pips, by mouse or keys
 
 ## Not yet
-Server-side battles, experience, evolution, natural spawning, sounds, storage beyond the party.
+Battles between players, evolution, natural spawning, sounds, storage beyond the party, and animating
+the creatures in the world during a battle.
 
 ## Try it
 Needs Horizon nightly 2026-12-25 or later (Minecraft 26.4.1). Put `companions.hmod` in the instance's
@@ -29,7 +32,7 @@ Needs Horizon nightly 2026-12-25 or later (Minecraft 26.4.1). Put `companions.hm
 | Up, Down | choose a slot |
 | M | summary |
 | O | show / hide the party bar |
-| N | practice battle |
+| N | battle the nearest wild creature within 10 blocks, or practise on a dummy |
 
 ## Build
 
@@ -61,6 +64,10 @@ the rights to its characters decide what you may do with it: keep it to yourself
 sharing, and don't commit it here.
 
 Test the importer with `python3 tools/test_import_pack.py`.
+
+## Code
+`bout.rs` is the rules, with no game in them; `duel.rs` runs battles on the server; `battle.rs` is the
+HUD and only plays what the server sends. `party.rs` keeps the party, `ui.rs` draws its bar and screen.
 
 ## Licence
 MIT, code and art in this repository. Not affiliated with Mojang or the Horizon project.

@@ -40,12 +40,8 @@ pub struct Species {
     pub model: Model,
 }
 
-/// The games' stat formula with average IVs (31 is perfect, this uses 15) and no EVs.
+/// A stat at a level: it grows straight with the species' base value.
 pub fn stat(species: &Species, index: usize, level: i32) -> i32 {
-    let value = (2 * species.base[index] + 15) * level / 100;
-    if index == 0 {
-        value + level + 10
-    } else {
-        value + 5
-    }
+    let value = species.base[index] * (level + 10);
+    if index == 0 { value / 50 + level + 8 } else { value / 70 + 3 }
 }

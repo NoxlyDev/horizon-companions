@@ -8,7 +8,7 @@ use mod_api::{
 
 use crate::data::Species;
 use crate::model::SPECIES;
-use crate::stats;
+use crate::{duel, stats};
 
 pub const SIZE: usize = 6;
 /// The longest nickname, in characters.
@@ -18,6 +18,8 @@ pub const NAME_MAX: usize = 14;
 pub struct Member {
     pub species: usize,
     pub level: i32,
+    /// Experience towards the next level.
+    pub xp: i32,
     pub health: f32,
     /// The UUID of its entity while it is out, 0 in its ball.
     pub out: u128,
@@ -26,6 +28,10 @@ pub struct Member {
 }
 
 impl Member {
+    /// One new to the party, in its ball and unnamed.
+    pub fn new(species: usize, level: i32, health: f32) -> Self {
+        Self { species, level, xp: 0, health, out: 0, nick: String::new() }
+    }
     pub fn species(&self) -> &'static Species {
         &SPECIES[self.species]
     }
@@ -52,6 +58,7 @@ fn encode(party: &Party) -> Result<Compound, AttachmentError> {
             m.nick
         );
         data.push((format!("m{i}").as_str().into(), Tag::String(line.as_str().into())));
+        data.push((format!("x{i}").as_str().into(), Tag::Int(m.xp)));
     }
     Ok(data.into_iter().collect())
 }
@@ -70,6 +77,11 @@ fn decode(data: &Compound) -> Result<Party, AttachmentError> {
         Some(Member {
             species: SPECIES.iter().position(|s| s.id == id)?,
             level: words.next()?.parse().ok()?,
+            // Its own tag: older parties have none.
+            xp: match data.get(&format!("x{i}").as_str().into()) {
+                Some(Tag::Int(xp)) => (*xp).max(0),
+                _ => 0,
+            },
             health: f32::from_bits(words.next()?.parse().ok()?),
             out: words.next()?.parse().ok()?,
             // The rest of the line, spaces and all.
@@ -102,6 +114,9 @@ fn tell(host: &mut dyn ServerHost, player: PlayerRef, line: String) {
 /// Sends the creature in `slot` out beside the player, or calls it back.
 pub fn toggle(host: &mut dyn ServerHost, player: PlayerRef, slot: usize) {
     let uuid = player.uuid();
+    if duel::busy(uuid) {
+        return;
+    }
     let mut party = load(host, uuid);
     let Some(member) = party.get_mut(slot) else {
         return;
@@ -138,8 +153,30 @@ pub fn toggle(host: &mut dyn ServerHost, player: PlayerRef, slot: usize) {
     save(host, uuid, party);
 }
 
+/// Calls everyone back, quietly.
+pub fn recall_all(host: &mut dyn ServerHost, player: PlayerRef) {
+    let mut party = load(host, player.uuid());
+    let Some(level) = player.level(host) else {
+        return;
+    };
+    for member in party.iter_mut().filter(|m| m.out != 0) {
+        if let Some(entity) = level.entity_by_uuid(host, EntityUuid(member.out)) {
+            if let Some(health) = host.living(entity).and_then(|l| l.health(host)) {
+                member.health = health.max(0.0);
+            }
+            entity.discard(host);
+        }
+        member.out = 0;
+    }
+    save(host, player.uuid(), party);
+}
+
 /// Trades two slots.
 pub fn swap(host: &mut dyn ServerHost, player: PlayerRef, a: usize, b: usize) {
+    // A battle knows its creatures by slot.
+    if duel::busy(player.uuid()) {
+        return;
+    }
     let mut party = load(host, player.uuid());
     if a != b && a < party.len() && b < party.len() {
         party.swap(a, b);
@@ -176,6 +213,9 @@ fn clean_name(name: &str) -> String {
 /// player, fainting, and slow recovery in the ball.
 pub fn tick(host: &mut dyn ServerHost, player: PlayerRef, recover: bool) {
     let uuid = player.uuid();
+    if duel::busy(uuid) {
+        return;
+    }
     let Ok(Some(mut party)) = PARTY.get_existing(host, uuid) else {
         return;
     };
@@ -239,6 +279,7 @@ mod tests {
         let member = |nick: &str| Member {
             species: 0,
             level: 9,
+            xp: 77,
             health: 12.5,
             out: u128::MAX,
             nick: nick.into(),
@@ -247,7 +288,7 @@ mod tests {
         let party = decode(&saved).unwrap();
         assert_eq!(party.len(), 2);
         assert_eq!((party[0].name(), party[1].name()), (SPECIES[0].name, "Api Kecil Ku"));
-        assert_eq!((party[1].health, party[1].out), (12.5, u128::MAX));
+        assert_eq!((party[1].health, party[1].out, party[1].xp), (12.5, u128::MAX, 77));
     }
 
     #[test]
@@ -260,6 +301,7 @@ mod tests {
         .into();
         let party = decode(&saved).unwrap();
         assert_eq!((party[0].level, party[0].health, party[0].nick.as_str()), (7, 20.0, ""));
+        assert_eq!(party[0].xp, 0);
     }
 
     #[test]

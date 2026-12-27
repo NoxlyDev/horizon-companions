@@ -1,7 +1,9 @@
 //! Creature companions for Horizon: caught into a party, sent out and called back.
 //! A wolf is underneath each.
 mod battle;
+mod bout;
 mod data;
+mod duel;
 mod model;
 mod party;
 mod render;
@@ -15,13 +17,14 @@ use mod_api::{
     self, AttachmentCodec, AttachmentError, AttachmentType, ClientHost, ClientTickPreEvent, Hooks,
     Compound, EntityJoinLevelEvent, Flow, GuiRenderPostEvent, Hand, HearsProjectileImpactsEvent,
     Holder, Host, HostSide, HostTransaction, Identifier, InteractionResult,
-    ItemPlace, ItemResource, ItemStack, KeyConflictContext, KeyRegistration, PayloadId, PlayerLoggedInEvent,
+    ItemPlace, ItemResource, ItemStack, KeyConflictContext, KeyRegistration, PayloadId, PlayerLoggedInEvent, PlayerLoggedOutEvent,
     ProjectileImpactEvent, Registrar, RegisterEntityRenderersEvent, RegistrationContext,
     RightClickBlockEvent, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent, ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenMouseButtonPressedPreEvent,
     ScreenRenderPostEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag, Text, ToServer,
     VarInt,
 };
 
+use bout::Action;
 use model::SPECIES;
 use ui::Request;
 
@@ -53,7 +56,7 @@ pub static OWNED: AttachmentType<i32> = AttachmentType {
 };
 
 static REQUEST: OnceLock<ToServer<Request>> = OnceLock::new();
-static TICKS: AtomicU64 = AtomicU64::new(0);
+pub static TICKS: AtomicU64 = AtomicU64::new(0);
 
 fn stack(host: &dyn ServerHost, id: &str) -> Option<ItemStack> {
     let key = host.item_key(&Identifier::parse(id).ok()?)?;
@@ -86,11 +89,25 @@ impl Hooks for Mod {
                     Request::Rename { slot: s, name } => {
                         party::rename(host, player, slot(s), name);
                     }
+                    Request::Fight { slot: s } => duel::start(host, player, slot(s)),
+                    Request::Move { index } => duel::act(host, player, Action::Move(slot(index))),
+                    Request::Bring { slot: s } => duel::act(host, player, Action::Swap(slot(s))),
+                    Request::Catch => duel::act(host, player, Action::Catch),
+                    Request::Flee => duel::act(host, player, Action::Flee),
+                    Request::Quit => duel::end(host, player.uuid(), None),
                 }
                 Ok(())
             },
         );
         let _ = REQUEST.set(token);
+        let update = view.play_to_client_typed::<duel::Update>(
+            PayloadId("companions:battle".into()),
+            |value, _| {
+                battle::receive(value);
+                Ok(())
+            },
+        );
+        let _ = duel::UPDATE.set(update);
     }
 
     fn register_entity_renderers(
@@ -134,16 +151,29 @@ impl Hooks for Mod {
             // Somebody's: the ball just bounces off.
             return Flow::Continue;
         }
-        let level_number = stats::LEVEL
-            .get_existing(host, Holder::Entity(id))
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| stats::wild_level(id));
+        if target.uuid(host).is_some_and(duel::fighting) {
+            return Flow::Continue;
+        }
+        let level_number = stats::level_of(host, target);
         let health = host.living(target).and_then(|l| l.health(host)).unwrap_or(1.0);
         let owner = host
             .entity(event.owner)
             .and_then(|e| e.uuid(host))
             .and_then(|uuid| host.player(uuid));
+        // The same odds as in a battle: tire it out first.
+        let chance = bout::catch_chance(health, stats::max_hp(species, level_number), level_number);
+        let seed = TICKS.load(Ordering::Relaxed) ^ u64::from(event.projectile) << 32;
+        if !bout::Dice::new(seed).chance(chance) {
+            if let Some(ball) = host.entity(event.projectile) {
+                ball.discard(host);
+            }
+            if let Some(player) = owner {
+                let line = format!("{} lepas! Lemahkan dulu lewat battle.", species.name);
+                let _ = player.tell(host, Text::literal(line));
+            }
+            event.cancelled = true;
+            return Flow::Cancel;
+        }
         let joins = owner.filter(|p| party::load(host, p.uuid()).len() < party::SIZE);
         let drop = if joins.is_none() {
             let Some(level) = host.level(event.dimension) else {
@@ -165,13 +195,7 @@ impl Hooks for Mod {
         }
         if let Some(player) = joins {
             let mut members = party::load(host, player.uuid());
-            members.push(party::Member {
-                species: index,
-                level: level_number,
-                health,
-                out: 0,
-                nick: String::new(),
-            });
+            members.push(party::Member::new(index, level_number, health));
             party::save(host, player.uuid(), members);
         } else if let Some((level, pos, ball)) = drop {
             let _ = level.pop_resource(host, pos, ball);
@@ -217,6 +241,10 @@ impl Hooks for Mod {
         party::save(host, event.player, members);
     }
 
+    fn player_logged_out(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
+        duel::end(host, event.player, None);
+    }
+
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
         if !matches!(event.phase, ServerTickPhase::ServerTickEnd { .. }) {
             return;
@@ -225,6 +253,7 @@ impl Hooks for Mod {
         if ticks % 10 != 0 {
             return;
         }
+        duel::tick(host);
         // In the ball, one health point every five seconds.
         for player in host.players().server_players() {
             party::tick(host, player, ticks % 100 == 0);
@@ -263,11 +292,11 @@ impl Hooks for Mod {
             ui::opened();
             host.mod_screen_open(ui::SCREEN);
         }
-        // Practice; with nobody able to fight, the summary shows why.
+        // The server answers with the battle, or says in chat why there is none.
         if host.consume_click(ui::SCREEN, "battle") {
-            let (party, selected) = ui::current();
-            battle::stop();
-            battle::start(party, selected);
+            ui::request(Request::Fight { slot: VarInt(ui::selected() as i32) });
+        }
+        if battle::take_open() {
             ui::opened();
             host.mod_screen_open(ui::SCREEN);
         }
@@ -403,7 +432,7 @@ fn open_ball(
         return false;
     };
     let mut members = party::load(host, player);
-    if members.len() >= party::SIZE {
+    if members.len() >= party::SIZE || duel::busy(player) {
         return false;
     }
     let (level, health) = stats::read_ball(held).unwrap_or_else(|| {
@@ -419,13 +448,7 @@ fn open_ball(
         })
         .is_ok();
     if taken {
-        members.push(party::Member {
-            species: index,
-            level,
-            health,
-            out: 0,
-            nick: String::new(),
-        });
+        members.push(party::Member::new(index, level, health));
         party::save(host, player, members);
     }
     taken

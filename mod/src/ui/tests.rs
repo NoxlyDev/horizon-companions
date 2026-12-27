@@ -6,6 +6,9 @@ use mod_api::{GuiClipRefusal, GuiEntityError};
 
 use super::*;
 
+/// Held by each test that uses the shared state.
+pub static ALONE: Mutex<()> = Mutex::new(());
+
 pub struct Canvas {
     size: [f32; 2],
     out: String,
@@ -56,7 +59,7 @@ impl DrawContext for Canvas {
 }
 
 pub fn member(species: usize, level: i32, part: f32, out: u128, nick: &str) -> Member {
-    let mut m = Member { species, level, health: 0.0, out, nick: nick.into() };
+    let mut m = Member { species, level, xp: 0, health: 0.0, out, nick: nick.into() };
     m.health = (m.max_hp() * part).floor();
     m
 }
@@ -77,6 +80,7 @@ pub fn middle([x, y, w, h]: Rect) -> [f32; 2] {
 /// One test: the state is shared.
 #[test]
 fn draws_and_takes_input() {
+    let _alone = ALONE.lock().unwrap();
     dump("empty", |c| screen(c, [0.0, 0.0]));
     set_party(vec![
         member(0, 12, 1.0, 0, ""),

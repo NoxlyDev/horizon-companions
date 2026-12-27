@@ -8,7 +8,7 @@ use mod_api::{
     ClientHost, DrawContext, GuiEntity, GuiEntityLook, GuiEntityView, Holder, PayloadCodec, VarInt,
 };
 
-use crate::data;
+use crate::{bout, data};
 use crate::party::{Member, NAME_MAX, PARTY, Party, SIZE};
 
 pub const SCREEN: &str = "companions";
@@ -19,6 +19,14 @@ pub enum Request {
     Toggle { slot: VarInt },
     Swap { a: VarInt, b: VarInt },
     Rename { slot: VarInt, name: String },
+    /// A battle with this creature first.
+    Fight { slot: VarInt },
+    Move { index: VarInt },
+    Bring { slot: VarInt },
+    Catch,
+    Flee,
+    /// The battle screen went away.
+    Quit,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -88,7 +96,7 @@ pub fn refresh(host: &mut dyn ClientHost) {
     set_party(party);
 }
 
-fn set_party(party: Party) {
+pub fn set_party(party: Party) {
     let mut s = STATE.lock().unwrap();
     s.selected = s.selected.min(party.len().saturating_sub(1));
     s.party = party;
@@ -124,10 +132,16 @@ fn ask_toggle(s: &mut State) {
     }
 }
 
-/// The party and the selected slot.
-pub fn current() -> (Party, usize) {
-    let s = STATE.lock().unwrap();
-    (s.party.clone(), s.selected)
+pub fn party() -> Party {
+    STATE.lock().unwrap().party.clone()
+}
+
+pub fn selected() -> usize {
+    STATE.lock().unwrap().selected
+}
+
+pub fn request(request: Request) {
+    STATE.lock().unwrap().requests.push(request);
 }
 
 pub fn close() {
@@ -395,7 +409,7 @@ pub fn screen(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     if let Some(member) = s.party.get(s.selected) {
         left_column(draw, s, member, &at, over);
         match s.tab {
-            Tab::Info => info_page(draw, s, member, at.page),
+            Tab::Info => info_page(draw, member, at.page),
             Tab::Stats => stats_page(draw, member, at.page),
         }
     } else {
@@ -473,14 +487,14 @@ fn left_column(
     centred(draw, label, at.send, if usable { WHITE } else { MUTED });
 }
 
-fn info_page(draw: &mut dyn DrawContext, s: &State, member: &Member, [x, y, w, _]: Rect) {
+fn info_page(draw: &mut dyn DrawContext, member: &Member, [x, y, w, _]: Rect) {
     let rows = [
         ("Spesies", member.species().name.to_owned()),
         ("Tipe", member.species().types.to_owned()),
         ("Level", member.level.to_string()),
         ("HP", format!("{}/{}", member.health.ceil(), member.max_hp())),
         ("Status", status(member).0.to_owned()),
-        ("Slot", (s.selected + 1).to_string()),
+        ("XP", format!("{}/{}", member.xp, bout::xp_needed(member.level))),
     ];
     for (i, (label, value)) in rows.iter().enumerate() {
         let top = y + 6.0 + i as f32 * 22.0;
