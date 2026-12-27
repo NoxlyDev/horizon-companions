@@ -1,0 +1,12 @@
+{
+  "key.companions.send": "Send out / recall",
+  "key.companions.slot_up": "Previous party slot",
+  "key.companions.slot_down": "Next party slot",
+  "key.companions.summary": "Party summary",
+  "key.companions.hide": "Show / hide party bar",
+  "key.companions.battle": "Practice battle",
+  "item.companions.catcher": "Catching Lantern",
+  "item.companions.lumo_catcher": "Catching Lantern (Lumo)",
+  "entity.companions.catcher": "Catching Lantern",
+  "entity.companions.lumo": "Lumo"
+}

@@ -1,0 +1,5 @@
+{
+  "template": "minecraft:snowball",
+  "item": "companions:catcher",
+  "damage": 0.0
+}

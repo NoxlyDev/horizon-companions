@@ -1,0 +1,6 @@
+{
+  "template": "minecraft:wolf",
+  "width": 0.7,
+  "height": 0.9,
+  "allowed_in_peaceful": true
+}

@@ -1,0 +1,16 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "pattern": [
+    " G ",
+    "GTG",
+    " G "
+  ],
+  "key": {
+    "G": "minecraft:gold_nugget",
+    "T": "minecraft:torch"
+  },
+  "result": {
+    "id": "companions:catcher",
+    "count": 4
+  }
+}
