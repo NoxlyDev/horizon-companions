@@ -45,5 +45,22 @@ To look at the UI without the game (needs Pillow and the DejaVu fonts):
 `tools/sample_creature.py` makes Lumo, the sample creature: its model, animations, texture and icons.
 Start there to add your own. A creature also needs an `entity_type` and a filled-lantern item in `mod/data`.
 
+## Import creatures from a pack you own
+The repository ships only its own sample creature. The importer reads Bedrock-format models and
+animations from a `.jar` or `.zip` on your computer and adds them to a local copy of the mod:
+
+    python3 tools/import_pack.py path/to/pack.jar name another_name
+    cd local
+    cargo horizon-mod build --wasm
+
+It looks for `name.geo.json`, `name.png`, and if they exist `name.animation.json` and a `name.json`
+with `baseStats`. Animations used are idle, walk and blink. GUI art, sounds and moves are not imported.
+
+`local/` is ignored by git. What you build there contains the pack's files, so the pack's licence and
+the rights to its characters decide what you may do with it: keep it to yourself unless they allow
+sharing, and don't commit it here.
+
+Test the importer with `python3 tools/test_import_pack.py`.
+
 ## Licence
-MIT, code and art. Not affiliated with Mojang or the Horizon project.
+MIT, code and art in this repository. Not affiliated with Mojang or the Horizon project.
