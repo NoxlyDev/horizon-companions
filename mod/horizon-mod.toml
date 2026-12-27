@@ -1,6 +1,6 @@
 id = "companions"
 name = "Horizon Companions"
-version = "0.1.0"
+version = "0.2.0"
 description = "Creature companions: catch them, keep a party of six, send them out. Includes one sample creature."
 authors = ["NoxlyDev"]
 api = "0.2"
@@ -8,5 +8,5 @@ side = "both"
 capabilities = ["registries"]
 
 [wasm]
-sha512 = "a1f086109ce6797874d5885332b84e51b3a03edade1b436e3fc39055a66153157d7662cfd65e726cf25030409e25de91c529c8d745832a1884b11c9ba1717500"
+sha512 = "5c2ad348a41ea1fecfd1b0462a4336995b9021b9f26e919117dc41416edc5513384152e9977ec5ce86697a7177a788f569dac87810deb2e7c1cf2284f476bb81"
 toolchain = "1.99.1 58cf8f9c35b355199727627d07ae34a4e2846d67"

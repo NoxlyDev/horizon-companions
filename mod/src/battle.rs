@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use mod_api::{DrawContext, GuiEntity, GuiEntityLook, GuiEntityView};
 
-use crate::party::{Member, Party};
+use crate::party::{Member, Party, SIZE};
 use crate::ui::{
     ACCENT, BAD, EDGE, GOOD, INSET, MUTED, PANEL, Rect, WARN, WHITE, block, centred, fitted, panel,
     type_colour,
@@ -28,7 +28,14 @@ struct Fighter {
     shown: f32,
     /// Ticks left of the flash after a hit.
     hurt: u32,
+    /// How far the card still has to slide in, 1 to 0.
+    enter: f32,
+    /// The last damage taken and how many ticks its number has floated.
+    popup: Option<(f32, f32)>,
 }
+
+/// Ticks a damage number floats.
+const FLOAT: f32 = 22.0;
 
 impl Fighter {
     fn of(member: &Member) -> Self {
@@ -41,11 +48,19 @@ impl Fighter {
             max: member.max_hp(),
             shown: member.health,
             hurt: 0,
+            enter: 1.0,
+            popup: None,
         }
     }
     fn hit(&mut self, amount: f32) {
+        self.popup = Some((amount.min(self.health), 0.0));
         self.health = (self.health - amount).max(0.0);
         self.hurt = 10;
+    }
+    /// Moves what is only for the eye, by the frame rather than the tick.
+    fn animate(&mut self, ticks: f32) {
+        self.enter = (self.enter - ticks / 8.0).max(0.0);
+        self.popup = self.popup.map(|(n, age)| (n, age + ticks)).filter(|(_, age)| *age < FLOAT);
     }
     fn tick(&mut self) {
         self.hurt = self.hurt.saturating_sub(1);
@@ -68,6 +83,7 @@ fn moves(types: &str) -> [Move; 4] {
         "Grass" => ("Cambuk Sulur", "Grass"),
         "Fire" => ("Semburan Bara", "Fire"),
         "Water" => ("Pancuran Deras", "Water"),
+        "Electric" => ("Sengatan Kilat", "Electric"),
         _ => ("Tenaga Dalam", "Normal"),
     };
     let own = kind(types.split('/').next().unwrap_or_default());
@@ -75,7 +91,7 @@ fn moves(types: &str) -> [Move; 4] {
         ("Hantam", "Normal", 8, 30),
         (own.0, own.1, 11, 15),
         ("Seruduk", "Normal", 14, 8),
-        ("Jurus Pamungkas", "Normal", 20, 3),
+        ("Pamungkas", "Normal", 20, 3),
     ]
     .map(|(name, kind, power, most)| Move { name, kind, power, uses: most, most })
 }
@@ -122,6 +138,8 @@ static BATTLE: Mutex<Option<Battle>> = Mutex::new(None);
 struct Choice {
     label: String,
     note: String,
+    /// The line over the menu while it is pointed at.
+    about: String,
     colour: u32,
     usable: bool,
 }
@@ -139,6 +157,8 @@ impl Battle {
             max,
             shown: max,
             hurt: 0,
+            enter: 1.0,
+            popup: None,
         };
         Self {
             slot,
@@ -164,28 +184,30 @@ impl Battle {
     }
 
     fn choices(&self) -> Vec<Choice> {
-        let choice = |label: &str, note: String, colour, usable| Choice {
+        let choice = |label: &str, note: String, about: &str, colour, usable| Choice {
             label: label.to_owned(),
             note,
+            about: about.to_owned(),
             colour,
             usable,
         };
         if self.over {
-            return vec![choice("Selesai", String::new(), ACCENT, true)];
+            return vec![choice("Selesai", String::new(), "Kembali ke dunia", ACCENT, true)];
         }
         match self.menu {
             Menu::Root => vec![
-                choice("Serang", String::new(), BAD, true),
-                choice("Ganti", String::new(), GOOD, self.party.len() > 1),
-                choice("Tangkap", String::new(), WARN, false),
-                choice("Kabur", String::new(), MUTED, true),
+                choice("Serang", String::new(), "Pilih jurus", BAD, true),
+                choice("Ganti", String::new(), "Tukar yang maju", GOOD, self.party.len() > 1),
+                choice("Tangkap", String::new(), "Tidak bisa di latihan", WARN, false),
+                choice("Kabur", String::new(), "Akhiri latihan", MUTED, true),
             ],
             Menu::Moves => self
                 .moves
                 .iter()
                 .map(|m| {
                     let uses = format!("{}/{}", m.uses, m.most);
-                    choice(m.name, uses, type_colour(m.kind), m.uses > 0)
+                    let about = format!("{}  -  Kekuatan {}", m.kind, m.power);
+                    choice(m.name, uses, &about, type_colour(m.kind), m.uses > 0)
                 })
                 .collect(),
             Menu::Swap => self
@@ -195,7 +217,14 @@ impl Battle {
                 .map(|(i, m)| {
                     let usable = i != self.slot && m.health > 0.0;
                     let note = format!("{}/{}", m.health.ceil(), m.max_hp());
-                    choice(m.name(), note, if usable { GOOD } else { EDGE }, usable)
+                    let about = if i == self.slot {
+                        "Sedang maju".to_owned()
+                    } else if m.health <= 0.0 {
+                        "Pingsan".to_owned()
+                    } else {
+                        format!("Lv.{}  {}", m.level, m.species().types)
+                    };
+                    choice(m.name(), note, &about, if usable { GOOD } else { EDGE }, usable)
                 })
                 .collect(),
         }
@@ -248,6 +277,11 @@ impl Battle {
             }
         }
         true
+    }
+
+    /// Whether a submenu is open that can be left.
+    fn can_go_back(&self) -> bool {
+        !self.over && !self.busy() && self.menu != Menu::Root && !self.must_swap
     }
 
     fn ask(&mut self) {
@@ -327,6 +361,9 @@ struct Layout {
     me: Rect,
     log: Rect,
     menu: Rect,
+    /// Over the menu: what the pointed-at choice does, and the way back.
+    about: Rect,
+    back: Rect,
 }
 
 impl Layout {
@@ -337,9 +374,12 @@ impl Layout {
         let log = (w * 0.44).floor();
         Self {
             foe: [x + w - 148.0, 10.0, 148.0, 38.0],
-            me: [x, y - 43.0, 148.0, 38.0],
+            // Never wider than the log, or it would run into the line over the menu.
+            me: [x, y - 43.0, log.min(148.0), 38.0],
             log: [x, y, log, 66.0],
             menu: [x + log + 4.0, y, w - log - 4.0, 66.0],
+            about: [x + log + 4.0, y - 19.0, w - log - 64.0, 16.0],
+            back: [x + w - 57.0, y - 19.0, 57.0, 16.0],
         }
     }
 
@@ -375,8 +415,13 @@ fn wrapped(draw: &dyn DrawContext, text: &str, room: f32) -> Vec<String> {
     lines
 }
 
-fn card(draw: &mut dyn DrawContext, fighter: &Fighter, rect: Rect, yaw: f32, numbers: bool) {
+/// A fighter's card. `mine` has its health in numbers and comes in from the left,
+/// the other from the right.
+fn card(draw: &mut dyn DrawContext, fighter: &Fighter, rect: Rect, mine: bool) {
     let [x, y, w, h] = rect;
+    let yaw = if mine { 25.0 } else { -25.0 };
+    let away = (fighter.enter * fighter.enter * 220.0).round();
+    let x = if mine { x - away } else { x + away };
     // A hit shakes the card and lights its rim.
     let shake = [0.0, 1.5, 0.0, -1.5][fighter.hurt as usize % 4];
     let x = x + shake;
@@ -400,7 +445,9 @@ fn card(draw: &mut dyn DrawContext, fighter: &Fighter, rect: Rect, yaw: f32, num
     draw.text(&name, [left, y + 5.0], WHITE, true);
     draw.text(&level, [left + room - level_width, y + 5.0], ACCENT, true);
 
-    let part = (fighter.shown / fighter.max).clamp(0.0, 1.0);
+    // The colour drops at once; the pale part shows what was just lost.
+    let share = |health: f32| (health / fighter.max).clamp(0.0, 1.0);
+    let part = share(fighter.health);
     let colour = if part > 0.5 {
         GOOD
     } else if part > 0.2 {
@@ -409,16 +456,39 @@ fn card(draw: &mut dyn DrawContext, fighter: &Fighter, rect: Rect, yaw: f32, num
         BAD
     };
     draw.fill([left, y + 16.0, room, 5.0], 0xFF05080E);
+    draw.fill([left, y + 16.0, room * share(fighter.shown), 5.0], 0xFFE9DCC4);
     draw.fill([left, y + 16.0, room * part, 5.0], colour);
     let mut tag = left;
     for kind in fighter.types.split('/') {
         block(draw, [tag, y + 26.0, 10.0, 6.0], type_colour(kind));
         tag += 13.0;
     }
-    if numbers {
+    if mine {
         let hp = format!("{}/{}", fighter.shown.ceil(), fighter.max);
         let right = left + room - draw.text_width(&hp);
         draw.text(&hp, [right, y + 25.0], MUTED, true);
+    }
+    if let Some((amount, age)) = fighter.popup {
+        // Rises beside the card, on its inner side, fading at the end.
+        let text = format!("-{}", amount.ceil());
+        let part = age / FLOAT;
+        let alpha = ((1.0 - part) * 2.0).clamp(0.05, 1.0);
+        let left = if mine { x + w + 6.0 } else { x - draw.text_width(&text) * 1.5 - 6.0 };
+        let argb = ((alpha * 255.0) as u32) << 24 | 0xFF8A70;
+        draw.text_scaled(&text, [left, y + 14.0 - part * 14.0], argb, true, 1.5);
+    }
+}
+
+/// A row of pips, one a slot: standing, fallen, and the one fighting.
+fn pips(draw: &mut dyn DrawContext, b: &Battle, [x, y]: [f32; 2]) {
+    for i in 0..SIZE {
+        let (colour, tall) = match b.party.get(i) {
+            None => (0x80182030, 3.0),
+            Some(m) if m.health <= 0.0 => (BAD, 3.0),
+            Some(_) if i == b.slot => (ACCENT, 5.0),
+            Some(_) => (GOOD, 3.0),
+        };
+        draw.fill([x + i as f32 * 11.0, y + 5.0 - tall, 9.0, tall], colour);
     }
 }
 
@@ -429,8 +499,12 @@ pub fn screen(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
     };
     b.size = draw.size();
     let at = Layout::new(b.size);
-    card(draw, &b.foe, at.foe, -25.0, false);
-    card(draw, &b.me, at.me, 25.0, true);
+    let ticks = draw.game_time_delta_ticks().clamp(0.0, 5.0);
+    b.me.animate(ticks);
+    b.foe.animate(ticks);
+    card(draw, &b.foe, at.foe, false);
+    card(draw, &b.me, at.me, true);
+    pips(draw, b, [at.me[0] + 1.0, at.me[1] - 8.0]);
     let turn = format!("Giliran {}", b.turn);
     let badge = [at.me[0], 10.0, draw.text_width(&turn) + 12.0, 15.0];
     panel(draw, badge, PANEL, EDGE);
@@ -458,10 +532,23 @@ pub fn screen(draw: &mut dyn DrawContext, mouse: [f32; 2]) {
         return;
     }
     let choices = b.choices();
+    // One thing is lit at a time: what the mouse is on, else where the keys are.
+    let pointed = (0..choices.len()).find(|i| within(mouse, at.choice(*i, choices.len())));
+    let focus = pointed.unwrap_or(b.cursor);
+    if let Some(choice) = choices.get(focus) {
+        panel(draw, at.about, PANEL, EDGE);
+        let line = fitted(&*draw, &choice.about, at.about[2] - 12.0);
+        draw.text(&line, [at.about[0] + 6.0, at.about[1] + 4.0], MUTED, false);
+    }
+    if b.can_go_back() {
+        let hot = within(mouse, at.back);
+        panel(draw, at.back, PANEL, if hot { ACCENT } else { EDGE });
+        centred(draw, "< Kembali", at.back, if hot { WHITE } else { MUTED });
+    }
     for (i, choice) in choices.iter().enumerate() {
         let rect = at.choice(i, choices.len());
         let [cx, cy, cw, ch] = rect;
-        let on = choice.usable && (within(mouse, rect) || i == b.cursor);
+        let on = choice.usable && i == focus;
         panel(draw, rect, if on { 0xFF2B3A56 } else { INSET }, if on { ACCENT } else { EDGE });
         let colour = if choice.usable { choice.colour } else { EDGE };
         draw.fill([cx + 1.0, cy + 1.0, 3.0, ch - 2.0], colour);
@@ -520,6 +607,10 @@ pub fn pressed(mouse: [f32; 2], button: i32) -> bool {
     };
     let count = b.choices().len();
     let at = Layout::new(b.size);
+    if b.can_go_back() && within(mouse, at.back) {
+        b.back();
+        return false;
+    }
     let hit = (0..count).find(|i| within(mouse, at.choice(*i, count)));
     hit.is_some_and(|i| !b.choose(i))
 }
@@ -564,6 +655,22 @@ mod tests {
         assert!(!with(|b| b.busy()));
     }
 
+    /// Nothing overlaps or leaves the screen at the smallest and larger GUI sizes.
+    #[test]
+    fn the_layout_fits() {
+        for size in [[320.0, 240.0], [427.0, 240.0], [640.0, 360.0], [960.0, 540.0]] {
+            let at = Layout::new(size);
+            let boxes = [at.foe, at.me, at.log, at.menu, at.about, at.back];
+            for (i, [x, y, w, h]) in boxes.into_iter().enumerate() {
+                assert!(x >= 0.0 && y >= 0.0 && x + w <= size[0] && y + h <= size[1]);
+                for [x2, y2, w2, h2] in &boxes[i + 1..] {
+                    let apart = x + w <= *x2 || x2 + w2 <= x || y + h <= *y2 || y2 + h2 <= y;
+                    assert!(apart, "{i} overlaps at {size:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_practice_bout_from_start_to_end() {
         assert!(!start(vec![member(0, 5, 0.0, 0, "")], 0), "nobody able");
@@ -578,13 +685,22 @@ mod tests {
         assert!(!key("key.keyboard.escape"), "Escape goes back first");
         assert_eq!(with(|b| b.menu), Menu::Root);
 
-        // Clicking works like the keys, and nothing is taken twice.
+        // The same with the button.
         let at = Layout::new([427.0, 240.0]);
+        key("key.keyboard.enter");
+        assert!(!pressed(middle(at.back), 0));
+        assert_eq!(with(|b| b.menu), Menu::Root);
+        assert!(!pressed(middle(at.back), 0), "no way back from the root by it");
+        assert!(active());
+
+        // Clicking works like the keys, and nothing is taken twice.
         assert!(!pressed(middle(at.choice(0, 4)), 0));
         assert!(!pressed(middle(at.choice(1, 4)), 0));
         let before = with(|b| b.foe.health);
         assert!(!pressed(middle(at.choice(1, 4)), 0));
-        tick(true);
+        for _ in 0..8 {
+            tick(true);
+        }
         dump("battle_hit", |c| screen(c, [0.0, 0.0]));
         settle();
         assert!(with(|b| b.foe.health) < before);

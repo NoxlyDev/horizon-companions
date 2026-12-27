@@ -25,6 +25,9 @@ impl DrawContext for Canvas {
     fn text(&mut self, text: &str, at: [f32; 2], argb: u32, _: bool) {
         writeln!(self.out, "text\t{argb}\t{} {}\t{text}", at[0], at[1]).unwrap();
     }
+    fn text_scaled(&mut self, text: &str, at: [f32; 2], argb: u32, shadow: bool, _: f32) {
+        self.text(text, at, argb, shadow);
+    }
     fn text_width(&self, text: &str) -> f32 {
         // The game font's usual advance is 6, with a few narrow letters.
         let wide = |c| match c {

@@ -10,7 +10,8 @@ The in-game text is in Indonesian.
 - Party of six, saved on the player, with nicknames, levels and health that recovers over time
 - Party bar on the HUD and a summary screen: info, stat chart, drag to swap, rename
 - Bone-animated creatures (idle, walk, blink)
-- Battle HUD, in a practice bout against a training dummy. It runs on the client with stand-in damage
+- Battle HUD: fighter cards, damage numbers, party pips, moves and swapping, by mouse or keys.
+  For now it is a practice bout against a training dummy. It runs on the client with stand-in damage
 
 ## Not yet
 Server-side battles, experience, evolution, natural spawning, sounds, storage beyond the party.
